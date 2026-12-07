@@ -1,0 +1,457 @@
+---
+title: "Untitled"
+author: "JCL"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(knitr)
+library(dplyr)
+library(tidyr)
+library(broom.mixed)
+library(lubridate)
+library(ggplot2)
+library(fs)
+library(lme4)
+library(metafor)
+library(stringr)
+library(xtable)
+
+# Load data from Shiiba et al 2025 ----
+
+# All households have infants 6 months or younger.
+# Only collected during daytime and inside the house. 
+
+# Members of participating households were instructed to wear a sensor for
+# seven days that included the two days they completed the diary. Participants were instructed to wear the sensors
+# on their chest at all times when in the house, from the time they woke up until the time they went to bed.
+
+# In the final dataset, we included households with at least 168 two household 
+# members and households that had sensor data available for all members, which 169 we refer as analytic participants in this paper.
+
+cfg <- config::get() # Load configuration file with base folder path.
+base_path <- path(cfg$base_path)
+hh_size_analysis_path <- path(base_path, 'household size analysis')
+result_path <- path(hh_size_analysis_path, 'results') # where the output plots and tables are saved.
+
+# Downloaded github repo. # https://github.com/lopmanlab/GlobalMix-sensor-analysis
+data_path_shiiba <- path(hh_size_analysis_path, 'contact data', 'shiiba 2025', 'GlobalMix-sensor-analysis-main', 'GlobalMix-sensor-analysis-main')
+
+dta_mo <- readRDS(path(data_path_shiiba, 'Mozambique', 'mo_sensor.RDS'))
+dta_gt <- readRDS(path(data_path_shiiba, 'Guatemala', 'gt_sensor.RDS'))
+dta_in <- readRDS(path(data_path_shiiba, 'India', 'in_sensor.RDS'))
+dta_pa <- readRDS(path(data_path_shiiba, 'Pakistan', 'pa_sensor.RDS'))
+
+dta_mo$country <- 'Mozambique'
+dta_gt$country <- 'Guatemala'
+dta_in$country <- 'India'
+dta_pa$country <- 'Pakistan'
+
+
+# Load data from Ozella et al 2018 (Italy) ----
+
+# infant_data.csv file downloaded from https://zenodo.org/records/1255839
+
+# Each household received sensors on separate days and the family members wore the sensors for 2–5 days
+
+data_path_ozella <- path(base_path, 'household size analysis','contact data', 'ozella 2018')
+dta_it_raw <- read.table(path(data_path_ozella, 'infant_data.csv'), sep = ';', header = TRUE)
+
+dta_it_raw |> 
+  mutate(time2 = dmy_hm(time)) -> dta_it_raw
+
+# The Italian data is per-contact. Need to aggregate into totals so it becomes like the other data.
+
+dta_it_raw |> 
+  group_by(Household, ID_sensor1, ID_sensor2) |> 
+  summarise(duration = sum(contact_duration), .groups = 'drop') |> 
+  rename(hh_id = Household, 
+         participant_id = ID_sensor1,
+         contact_id = ID_sensor2) |> 
+  mutate(country = 'Italy') -> dta_it
+
+
+# Italy: Some individuals not counted. must stack.
+
+
+# Merge datasets. ----
+
+dta <- bind_rows(dta_mo, dta_gt, dta_in,  dta_pa, dta_it)
+
+
+# Data frames with followup duration. ----
+
+# Most data sets are followup for 48 hours (presumably), except the Italian one.
+dta_household_followup_duration_48 <- data.frame(hh_id = unique(dta$hh_id),
+                                                 followup_duration_hours = 48)
+  
+dta_it_raw |> 
+  group_by(Household) |> 
+  summarise(start = min(time2),
+            end = max(time2), .groups = 'drop') |> 
+  mutate(followup_duration_hours_it = as.numeric(end - start)) |> 
+  rename(hh_id = Household) |> 
+  select(hh_id, followup_duration_hours_it) -> dta_household_followup_duration_it
+
+
+
+dta_household_followup_duration_48 |> 
+  left_join(dta_household_followup_duration_it, by = 'hh_id') |> 
+  mutate(followup_duration_hours = ifelse(!is.na(followup_duration_hours_it), followup_duration_hours_it, followup_duration_hours)) |>
+  select(hh_id, followup_duration_hours) -> dta_household_followup_duration
+
+
+# Useful quantities ----
+
+all_countries <- unique(dta$country)
+
+all_hh_id <- unique(dta$hh_id)
+
+```
+
+## Household Size
+
+There are in total `r length(all_hh_id)` households in the data set.
+
+```{r hh_size, echo = FALSE}
+
+# compute household sizes
+dta |> 
+  group_by(country, hh_id) |> 
+  summarise(hh_size = length(unique(c(participant_id, contact_id))), .groups = 'drop') -> dta_hh_size
+
+dta_hh_size |> 
+  group_by(country, hh_size) |> 
+  summarise(N = n(), .groups = 'drop') |> 
+  complete(hh_size, fill = list(N=0)) |> 
+  pivot_wider(names_from = 'country', 
+              values_from = 'N', 
+              values_fill = list(N = 0)) -> dta_hh_size_count_by_country
+
+dta_hh_size_count_by_country |> 
+  summarise(across(where(is.numeric), sum),
+            across(where(is.character), ~'Total'), .groups = 'drop') |> 
+  mutate(hh_size = 'TOTAL') -> dta_hh_size_count_total
+
+
+
+
+dta_hh_size_count_by_country |> 
+  mutate(hh_size = as.character(hh_size)) |> 
+  bind_rows(dta_hh_size_count_total) |> 
+  kable()
+  
+```
+
+```{r duration, echo=FALSE}
+
+# Stack the data.
+# The data is one row per edge (whose nodes are called participant and contact).
+# To get one row per individual for analysis (ie one row per "node"), we need to stack the data and then aggregate. 
+# we name the new, merged, column "person_id".
+
+
+# Remove duplicated pairs (where some edges are counted twice. )
+dta |>
+  group_by(country, hh_id) |>
+  # Make a pair indicator, sorted alphabetically.
+  mutate(pair = paste0(pmin(participant_id, contact_id), '-', pmax(participant_id, contact_id))) |>
+  mutate(duplicated_pair = duplicated(pair)) |>
+  ungroup() |>
+  filter(!duplicated_pair) -> dta_deduplicated
+
+
+dta_deduplicated |>
+  select(country, hh_id, participant_id, duration) |> 
+  rename(person_id = participant_id)-> dta_participant
+
+dta_deduplicated |> 
+  select(country, hh_id, contact_id, duration) |> 
+  rename(person_id = contact_id) -> dta_contact
+
+dta_stacked <- bind_rows(dta_participant, dta_contact)
+
+
+
+# Compute total duration for each participant.
+dta_stacked |> 
+  group_by(country, hh_id, person_id) |> 
+  summarise(duration_total_seconds = sum(duration),
+            duration_total_hours = sum(duration) / 3600, .groups = 'drop') |> # 3600 seconds in an hour.
+  left_join(dta_hh_size, by = c('hh_id',  'country')) |> 
+  left_join(dta_household_followup_duration, by = c('hh_id')) |> 
+  #mutate(duration_proportion = duration_total / (hours_48_in_sec * (hh_size-1))) |>
+  mutate(duration_per_24hrs = duration_total_hours / (followup_duration_hours/24)) |> 
+  mutate(hh_size_minus_1 = hh_size - 1,
+         log_hh_size_minus_1 = log(hh_size_minus_1),
+         log_hh_size = log(hh_size)) -> dta_total_duration
+
+
+# compute descriptive stats.
+dta_total_duration |> 
+  group_by(country, hh_size) |> 
+  summarise(mean_hours = mean(duration_total_hours),
+            sd_hours = sd(duration_total_hours),
+            q95_hours = quantile(duration_total_hours, probs = 0.95),
+            q05_hours = quantile(duration_total_hours, probs = 0.05),
+            
+            mean_hours_per_24 = mean(duration_per_24hrs),
+            sd_hours_per_24 = sd(duration_per_24hrs),
+            q95_hours_per_24 = quantile(duration_per_24hrs, probs = 0.95),
+            q05_hours_per_24 = quantile(duration_per_24hrs, probs = 0.05), .groups = 'drop') -> dta_household_size_duration_stats
+
+
+```
+
+# Histogram, total duration per household
+
+The shows a histogram of the total contact duration per person, for each household.
+
+```{r duration_histogram_1, echo=FALSE}
+
+# # Plot each household, barplot/histogram of the total durations. 
+# dta_total_duration |> 
+#   mutate(hh_id_lab = sprintf("%s (n=%d)", hh_id, hh_size)) |> 
+#   ggplot(aes(x = duration_total_hours)) +
+#   geom_histogram(binwidth = 1) +
+#   xlab('contact duration (hours)') +
+#   theme_bw() 
+
+
+dta_total_duration |>
+  ggplot(aes(x = duration_per_24hrs)) +
+  geom_histogram() +
+  geom_histogram(binwidth = 1) +
+  xlab('total contact duration (hours), per 24 hours') +
+  theme_bw() -> plt_duration_histogram
+
+plt_duration_histogram
+
+
+```
+
+The shows a histogram of the total contact duration per person, for each household.
+
+```{r duration_histogram_2, echo=FALSE}
+
+for (ii in 1:length(all_countries)){
+  dta_total_duration |> 
+  filter(country == all_countries[ii]) |> 
+  mutate(hh_id_lab = sprintf("%s (n=%d)", hh_id, hh_size)) |> 
+  ggplot(aes(x = duration_per_24hrs)) +
+  geom_histogram(binwidth = 1) +
+  facet_wrap(~ hh_id_lab) +
+  xlab('contact duration (hours), per 24 hours') +
+  labs(title = all_countries[ii]) +
+  theme_bw() -> plt_duration_histogram
+  
+  print(plt_duration_histogram)
+  
+}
+
+
+```
+
+# Average contact duration by household size
+
+```{r duration_size_mean_plot, echo=FALSE}
+
+# dta_household_size_duration_stats |> 
+#   ggplot(aes(x = hh_size, y = mean_hours, ymin = q05_hours, ymax = q95_hours)) +
+#   geom_jitter(mapping = aes(x = hh_size, y = duration_total), data = dta_total_duration, inherit.aes = FALSE) +
+#   geom_errorbar(width=0.5) +
+#   geom_point(size = 3) +
+#   theme_bw() +
+#   ylab('mean 90% quantile') +
+#   xlab('Household members') +
+#   scale_x_continuous(breaks = 1:max(dta_household_size_duration_stats$hh_size))
+
+
+# dta_total_duration |> 
+#   ggplot(aes(x = hh_size, y = duration_total_hours)) +
+#   geom_jitter(width = 0.1, height = 0, size=1, color = 'grey28') +
+#   geom_errorbar(mapping = aes(x = hh_size, ymin = q05_hours, ymax = q95_hours), data=dta_household_size_duration_stats, width=0.5, inherit.aes = FALSE) +
+#   geom_point(mapping = aes(x = hh_size, y = mean_hours), data=dta_household_size_duration_stats, size=3, color = 'red', inherit.aes = FALSE) +
+#   theme_bw() +
+#   ylab('total contact (hours)') +
+#   xlab('Household members') +
+#   labs(title = 'Total contact duration by household size',
+#        subtitle = 'Mean and 90% quantile') +
+#   facet_wrap(~ country) +
+#   scale_x_continuous(breaks = 1:max(dta_household_size_duration_stats$hh_size))
+
+
+
+dta_total_duration |> 
+  ggplot(aes(x = hh_size, y = duration_per_24hrs)) +
+  geom_jitter(width = 0.1, height = 0, size=1, color = 'grey28') +
+  geom_errorbar(mapping = aes(x = hh_size, ymin = q05_hours_per_24, ymax = q95_hours_per_24), 
+                data=dta_household_size_duration_stats, width=0.5, inherit.aes = FALSE) +
+  geom_point(mapping = aes(x = hh_size, y = mean_hours_per_24), 
+             data=dta_household_size_duration_stats, size=3, color = 'red', inherit.aes = FALSE) +
+  theme_bw() +
+  ylab('total contact (hours)') +
+  xlab('Household members') +
+  labs(title = 'Total contact duration (hours) per 24 hours, by household size',
+       subtitle = 'Mean and 90% quantile') +
+  facet_wrap(~ country) +
+  scale_x_continuous(breaks = 1:max(dta_household_size_duration_stats$hh_size))
+
+
+```
+
+```{r duration_size_mean_table, echo=FALSE}
+
+dta_household_size_duration_stats |> 
+  select(country, hh_size, mean_hours_per_24) |> 
+  pivot_wider(names_from = 'country', values_from = 'mean_hours_per_24') |> 
+  kable(digits=1)
+
+```
+
+# Regression analysis
+
+```{r regression, echo=FALSE}
+
+# glmer_res <- dta_total_duration |> 
+#       split(dta_total_duration$country) |> 
+#       map(\(df) glmer(duration_total ~ 1 + (1 | hh_id) + log_hh_size, data = df, family = Gamma('log')))
+
+
+# Altnerative model formulation:
+# One can also use offset to get the exact same results. 
+# dta_total_duration |> 
+#   group_by(country) |> 
+#   mutate(log_followup_duration_hours = log(followup_duration_hours)) |> 
+#   do(tidy(glmer(duration_total_hours ~ offset(log_followup_duration_hours) + 1 + (1 | hh_id) + log_hh_size_minus_1, data = ., family = Gamma('log')), conf.int = TRUE)) |> 
+#   select(-statistic) |> 
+#   filter(term == 'log_hh_size_minus_1') |> 
+#   kable(digits=3)
+
+
+dta_total_duration |> 
+  group_by(country) |> 
+  do(tidy(glmer(duration_per_24hrs ~ 1 + (1 | hh_id) + log_hh_size_minus_1, data = ., family = Gamma('log')), conf.int = TRUE)) |> 
+  filter(!duplicated(term)) |> # Seem to be a bug in tidy() when conf.int = TRUE, the random effect row is duplicated.
+  ungroup() |> 
+  select(-statistic, -effect, -group, -p.value) -> glmer_res_df
+
+
+glmer_res_df |> 
+  mutate(estimate_ci = sprintf('% .2f [% .2f - % .2f]', estimate, conf.low, conf.high)) |> 
+    mutate(estimate_ci = ifelse(term == 'sd__(Intercept)', sprintf('% .2f', estimate), estimate_ci)) |> 
+  select(country, term, estimate_ci) |> 
+  pivot_wider(names_from = 'term', values_from = 'estimate_ci') -> glmer_res_df_table
+
+kable(glmer_res_df_table)
+
+
+```
+
+```{r regression_forest_plot, echo=FALSE}
+
+
+glmer_res_df |> 
+  filter(term == 'log_hh_size_minus_1') |> 
+  mutate(estimate_label = sprintf('% 0.2f [% 0.2f  - %0.2f]', estimate, conf.low, conf.high)) -> glmer_res_df_plt
+
+
+glmer_res_df_plt |> 
+  ggplot(aes(x = estimate, y = country, xmin = conf.low, xmax = conf.high)) +
+  geom_errorbar(width = 0) +
+  geom_point(size=2) +
+  scale_y_discrete(sec.axis = dup_axis(labels = glmer_res_df_plt$estimate_label)) +
+    scale_x_continuous(breaks = c(-5:5)) +
+  geom_vline(xintercept = 0, linetype = 'dashed') +
+  geom_vline(xintercept = 1, linetype = 'dashed') +
+  ylab('') +
+  xlab('\u03B7 (estimate, 95% CI) ') +
+  theme_minimal() +
+  theme(text = element_text(size=13), 
+        panel.grid = element_blank(),
+        axis.line.x.bottom = element_line(),
+        plot.title = element_text(hjust = 0.5),
+        legend.position="none") +
+  labs(title = '~~ Proximity Sensor data ~~')
+
+
+# Meta analysis
+
+# Fit random-effects meta analysis model.
+rma_res <- rma(yi = glmer_res_df_plt$estimate, 
+                sei = glmer_res_df_plt$std.error, 
+                slab = glmer_res_df_plt$country,
+                measure = 'GEN')
+
+# Get eh meta analysis summary.
+rma_res_estimate_df <- as.data.frame(predict(rma_res))
+rma_res_estimate_df$tau <- sqrt(rma_res$tau2)
+rma_res_estimate_df$i.squared <- glance(rma_res)$i.squared
+
+glmer_res_df_plt |> 
+    arrange(country) |> 
+    add_row(country = ' Pooled estimate (CI)',
+            estimate = rma_res_estimate_df$pred,
+            conf.low = rma_res_estimate_df$ci.lb,
+            conf.high = rma_res_estimate_df$ci.ub) |> 
+    add_row(country = 'Pooled estimate (PI)',
+            estimate = rma_res_estimate_df$pred,
+            conf.low = rma_res_estimate_df$pi.lb,
+            conf.high = rma_res_estimate_df$pi.ub) |> 
+    mutate(meta_analysis = as.character(str_detect(country, 'Pooled estimate'))) |> 
+    mutate(estimate_label = sprintf('% 0.2f [% 0.2f  - %0.2f]', estimate, conf.low, conf.high)) |> 
+    #mutate(estimate_label = ifelse(is.na(estimate), sprintf('%4s [% 0.2f  - %0.2f]', '', ci_lwr, ci_upr), estimate_label)) |> 
+    mutate(model_label = factor(country, levels = rev(country), ordered = TRUE)) -> df_plot
+  
+
+
+df_plot |> 
+    ggplot(aes(x = estimate, y = model_label, xmin = conf.low, xmax = conf.high, shape = meta_analysis)) +
+    geom_errorbar(width = 0) +
+    geom_point(size=2) +
+    scale_x_continuous(breaks = c(-5:10)) +
+    scale_y_discrete(sec.axis = dup_axis(labels = rev(df_plot$estimate_label))) +
+    #scale_color_manual(values = c('FALSE' = 'black', 'TRUE' = 'cadetblue')) +
+    scale_shape_manual(values = c('FALSE' = 19, 'TRUE' = 15)) +
+    geom_vline(xintercept = 0, linetype = 'dashed') +
+    geom_vline(xintercept = 1, linetype = 'dashed') +
+    ylab('') +
+    xlab('\u03B7 (estimate, 95% CI) ') +
+    theme_minimal() +
+    theme(text = element_text(size=18), 
+          panel.grid = element_blank(),
+          axis.line.x.bottom = element_line(),
+          plot.title = element_text(hjust = 0.5),
+          legend.position="none") -> plt_meta_analysis
+
+plt_meta_analysis
+
+
+ggsave(path(result_path, 'forest_plot_proximity_sensors.png'), plt_meta_analysis, width = 9, height = 6)
+
+
+```
+
+```{r table_for_supplement, echo=FALSE}
+
+
+dta_hh_size |> 
+  group_by(country) |> 
+  summarise(N_households = n(), 
+            mean_hh_size = mean(hh_size)) |> 
+  left_join(glmer_res_df_table, by = 'country') -> df_final_results
+
+# xtable(df_final_results, caption = '', label = '')
+
+df_final_results |> 
+  xtable(digits = 1, caption = 'Results from the generalized mixed effects regression analysis of proximity sensor data', label = 'tab:app-prox_regression') |> 
+  print(file = path(result_path, 'proximity_sensors_regression.txt'), include.rownames = FALSE)
+
+df_final_results |> 
+  kable(digits=1) 
+
+
+```

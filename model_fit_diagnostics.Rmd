@@ -1,0 +1,71 @@
+---
+title: "Model fit report"
+author: "JCL"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  model_fit: NULL
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+
+library(rmarkdown)
+
+source('model_hh_size_dependence.R')
+
+model_fit <- params$model_fit
+
+```
+
+`r paste('##', model_fit$model_name)`
+
+
+## Parameter estimates
+
+
+```{r param_est}
+
+df_params <- data.frame(parameter = c('exp(theta)', 'eta'),
+                        estimate = model_fit$optim_res$par,
+                        ci_lwr = model_fit$confint_lwr,
+                        ci_upr = model_fit$confint_upr)
+
+# Exponentiate theta.
+df_params$estimate[1] <- exp(df_params$estimate[1])
+df_params$ci_lwr[1] <- exp(df_params$ci_lwr[1])
+df_params$ci_upr[1] <- exp(df_params$ci_upr[1])
+
+knitr::kable(df_params, digits = 3)
+
+
+```
+
+## Data summary
+
+
+```{r data_summary}
+knitr::kable(model_fit$data_summary)
+
+```
+
+
+```{r data_summary_by_0}
+knitr::kable(model_fit$data_summary_by_0)
+
+```
+
+
+## Model Prediction Plots
+
+```{r plot_1}
+plot_model_predictions2(model_fit)
+```
+
+
+
+
+
+
+
+
